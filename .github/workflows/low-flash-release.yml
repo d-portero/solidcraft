@@ -1,0 +1,190 @@
+name: Low-Flash Windows Build
+
+on:
+  schedule:
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream release tag to build (leave empty for latest release)'
+        required: false
+        default: ''
+        type: string
+      force_rebuild:
+        description: 'Rebuild even if a low-flash release already exists for this tag'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: low-flash-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Determine target release tag
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            upstream_tag="$INPUT_TAG"
+          else
+            upstream_tag=$(gh api repos/tangency-labs/solidcraft/releases/latest --jq .tag_name)
+          fi
+
+          if [ -z "$upstream_tag" ] || [ "$upstream_tag" = "null" ]; then
+            echo "::error::Could not determine upstream release tag"
+            exit 1
+          fi
+
+          release_tag="${upstream_tag}-low-flash"
+          echo "upstream_tag=$upstream_tag" >>"$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >>"$GITHUB_OUTPUT"
+
+          if gh release view "$release_tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            if [ "$FORCE_REBUILD" = "true" ]; then
+              echo "Release $release_tag already exists, rebuilding due to force_rebuild=true"
+              echo "should_build=true" >>"$GITHUB_OUTPUT"
+            else
+              echo "Release $release_tag already exists; skipping build."
+              echo "should_build=false" >>"$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Release $release_tag not found; scheduling build."
+            echo "should_build=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build Windows x64 (${{ needs.check.outputs.upstream_tag }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+      RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+    steps:
+      - name: Checkout upstream release tag
+        uses: actions/checkout@v4
+        with:
+          repository: tangency-labs/solidcraft
+          ref: refs/tags/${{ needs.check.outputs.upstream_tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply low-flash-default patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --depth=2 "https://github.com/${{ github.repository }}.git" refs/heads/low-flash-default
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch low-flash-default branch" }
+          git cherry-pick FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Cherry-pick conflict applying low-flash-default onto $env:UPSTREAM_TAG. Rebase the low-flash-default branch onto $env:UPSTREAM_TAG."
+            exit 1
+          }
+          git log -n 2 --oneline
+
+      - name: Read Rust toolchain channel
+        id: tc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Select-String -Path rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "Could not read channel from rust-toolchain.toml" }
+          $channel = $m.Matches[0].Groups[1].Value
+          Write-Output "channel=$channel" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.tc.outputs.channel }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: low-flash-windows-x64
+
+      - name: Install WiX 5.0.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          if (-not (($env:PATH -split ';') -contains $tools)) {
+            $env:PATH = "$tools;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $tools
+          }
+          dotnet tool update --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and package Windows x64 MSI and portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:UPSTREAM_TAG.TrimStart('v')
+          $env:SOLIDCRAFT_VERSION = "$ver-low-flash"
+          ./packaging/windows/package.ps1 -Arch x64
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pub = "dist/publish"
+          Remove-Item -Recurse -Force $pub -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $pub | Out-Null
+          $msi = Get-Item "dist/release/solidcraft-*-windows-x64.msi" | Select-Object -First 1
+          $zip = Get-Item "dist/release/solidcraft-*-windows-x64-portable.zip" | Select-Object -First 1
+          if (-not $msi) { throw "Missing built MSI in dist/release" }
+          if (-not $zip) { throw "Missing built portable zip in dist/release" }
+          Copy-Item $msi.FullName $pub
+          Copy-Item $zip.FullName $pub
+          Copy-Item $msi.FullName (Join-Path $pub "solidcraft-windows-x64.msi")
+          Copy-Item $zip.FullName (Join-Path $pub "solidcraft-windows-x64-portable.zip")
+          Get-ChildItem $pub | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $null = gh release view $env:RELEASE_TAG --repo $env:GH_REPO 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete $env:RELEASE_TAG --repo $env:GH_REPO --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $notes = @(
+            "Automated Windows x64 build of SolidCraft $env:UPSTREAM_TAG with low-flash hover defaults enabled:"
+            ""
+            "- **Outline hovered faces without lighting the surface**: ON by default"
+            "- **Highlight sketch profiles on hover only during profile commands**: ON by default"
+            ""
+            "Upstream release: https://github.com/tangency-labs/solidcraft/releases/tag/$env:UPSTREAM_TAG"
+          ) -join "`n"
+          $files = Get-ChildItem "dist/publish/*" | ForEach-Object { $_.FullName }
+          gh release create $env:RELEASE_TAG @files --repo $env:GH_REPO --title "SolidCraft $env:UPSTREAM_TAG (Low-Flash)" --notes $notes --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
