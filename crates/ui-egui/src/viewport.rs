@@ -9276,21 +9276,28 @@ fn light_preview_faces(
     edge: EdgeColours,
     lit: impl Fn(usize) -> bool,
 ) {
-    let lift = t.hover_face_lift;
-    let (r, g, b) = body_rgb(app, body);
-    mesh_tris(sc, mesh, [r.saturating_add(lift), g.saturating_add(lift), b.saturating_add(lift), 255], true, |face| lit(face as usize));
-    let edges = || {
-        mesh.edges
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| {
-                mesh.edge_pickable(*index) && mesh.edge_faces.get(*index).is_some_and(|adjacent| adjacent.iter().any(|face| lit(*face as usize)))
-            })
-            .map(|(_, e)| e.as_slice())
-    };
-    let normals = edge_normal_lookup(mesh, edges());
-    for e in edges() {
-        edge_lines(sc, e, edge, 1.5, &normals(e));
+    let outline_only = app.preferences.hover_face_outline_only;
+    let edges: Vec<&[Vec3]> = mesh
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(index, edge)| {
+            edge.len() >= 2
+                && mesh.edge_pickable(*index)
+                && mesh.edge_faces.get(*index).is_some_and(|adjacent| adjacent.iter().any(|face| lit(*face as usize)))
+        })
+        .map(|(_, e)| e.as_slice())
+        .collect();
+    let use_outline_only = outline_only && !edges.is_empty();
+    if !use_outline_only {
+        let lift = t.hover_face_lift;
+        let (r, g, b) = body_rgb(app, body);
+        mesh_tris(sc, mesh, [r.saturating_add(lift), g.saturating_add(lift), b.saturating_add(lift), 255], true, |face| lit(face as usize));
+    }
+    let (edge, width) = if use_outline_only { (lit_edge_colours(sc, t), crate::prefs::hover_edge_width(&app.preferences)) } else { (edge, 1.5) };
+    let normals = edge_normal_lookup(mesh, edges.iter().copied());
+    for e in &edges {
+        edge_lines(sc, e, edge, width, &normals(e));
     }
 }
 
@@ -9800,7 +9807,10 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         colour.to_array().hash(&mut h);
     }
     lights_hovered_edge(app).hash(&mut h);
+    app.preferences.hover_face_outline_only.hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
+    app.preferences.hover_profile_commands_only.hash(&mut h);
+    hover_profile_shown(app).hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
     // which display quality its plan and edges are made (this window's).
     crate::prefs::drawn_quality(app).hash(&mut h);
@@ -10382,6 +10392,18 @@ fn lights_hovered_edge(app: &SolveApp) -> bool {
     app.preferences.hover_edge_lit && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Fillet { .. }))
 }
 
+/// Whether the open dialog's active input accepts sketch profiles.
+fn command_wants_profiles(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|d| d.wants_picks() && d.active_input().is_some_and(|input| input.accept & crate::selection::PROFILES != 0))
+}
+
+/// Whether hovering a sketch profile highlights it over the sketch's constant profile shading.
+fn hover_profile_shown(app: &SolveApp) -> bool {
+    !app.preferences.hover_profile_commands_only
+        || command_wants_profiles(app)
+        || matches!(app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()), Some((_, Sel::Profile { .. })))
+}
+
 /// With nothing running (no command, tool or sketch, and faces picked as faces), the faces of the
 /// body under the pointer that the feature which made the hovered face made, found by their
 /// persistent names as `feature_parts` finds them (#10912). Off unless Preferences › Graphics
@@ -10740,8 +10762,20 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     if let Some((name, face)) = through_face
         && let Some(body) = st.body(name)
     {
-        let fill = sc.color(c4(t.hover_profile));
-        mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+        let m = drawn(body);
+        let edges: Vec<usize> = patch_edges(&m, &m.surface_patch(face)).filter(|&e| m.edges.get(e).is_some_and(|p| p.len() >= 2)).collect();
+        if app.preferences.hover_face_outline_only && !edges.is_empty() {
+            let lit = lit_edge_colours(&mut sc, &t);
+            let w = crate::prefs::hover_edge_width(&app.preferences);
+            for e in edges {
+                if let Some(p) = m.edges.get(e) {
+                    edge_lines(&mut sc, p, lit, w, &[]);
+                }
+            }
+        } else {
+            let fill = sc.color(c4(t.hover_profile));
+            mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+        }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
     // The cached opaque feedback block only carries depth-tested triangles and lines.
@@ -10782,7 +10816,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .hover_feature
         .filter(|id| crate::sketch_view::active_sketch(app) != Some(*id) && !sketches.contains(id) && st.sketch(*id).is_some());
     let projected = sel.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
-        || matches!(hover, Some(Hit::Profile { .. }))
+        || (matches!(hover, Some(Hit::Profile { .. })) && hover_profile_shown(app))
         || !sketches.is_empty()
         || hover_sketch.is_some()
         || app.viewport.ink_move.is_some();
@@ -11222,8 +11256,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             selected_faces.entry(body.as_str()).or_default().insert(*index);
         }
     }
+    let outline_only = app.preferences.hover_face_outline_only;
+    let lit_hover_edge = outline_only.then(|| lit_edge_colours(&mut feedback, &t));
+    let face_edge_width = if outline_only { crate::prefs::hover_edge_width(&app.preferences) } else { 1.5 };
     for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name)) {
-        let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or(hover_edge, |(_, edge)| edge);
+        let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or_else(|| lit_hover_edge.unwrap_or(hover_edge), |(_, edge)| edge);
         // A body the preview stands in for is not lit, its old faces fighting with the preview,
         // but outlined by what the preview draws for it where it says (a combine's result, or a
         // tool it ghosts).
@@ -11243,7 +11280,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             for m in stand_ins {
                 for (ei, e) in m.edges.iter().enumerate() {
                     if m.edge_pickable(ei) {
-                        edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+                        edge_lines(&mut feedback, e, hover_edge, face_edge_width, &[]);
                     }
                 }
             }
@@ -11251,11 +11288,18 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
         let m = if outlines { shown(b) } else { drawn(b) };
         let use_outlines = outlines && has_pickable_outline(&m);
+        let has_hovered_outline = if whole {
+            has_pickable_outline(&m)
+        } else {
+            m.edges.iter().enumerate().any(|(ei, e)| {
+                e.len() >= 2 && m.edge_pickable(ei) && m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize))))
+            })
+        };
         let base = body_color(&s.doc, b).unwrap_or(t.body);
         let k = t.hover_face_lift;
         let hover_col = [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255];
         let selected_body = selected_whole.contains(b.name.as_str());
-        if !selected_body && !use_outlines {
+        if !selected_body && !use_outlines && !(outline_only && has_hovered_outline) {
             // A whole body the model draws from a plan is lit by redrawing the plan's own
             // evaluated triangles, not by building every triangle again (see `highlight_plan`).
             let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
@@ -11276,11 +11320,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // The few it can pick that the model does not draw (smooth edges in a shaded view) are
         // copied as before. A mesh's outlines are drawn but never lit: such a body is copied.
         let lit_here = whole && !use_outlines && !m.display_only_edges && gpu_lit(b);
-        let block_lit = lit_here.then(|| highlight_edges(app, b, hover_edge, 1.5)).flatten();
+        let block_lit = lit_here.then(|| highlight_edges(app, b, hover_edge, face_edge_width)).flatten();
         let shared_lit = block_lit.is_none()
             && lit_here
-            && crate::gpu::lit_line_style(hover_edge.halo, 1.5 + 3.0, true)
-                .zip(crate::gpu::lit_line_style(hover_edge.core, 1.5, true))
+            && crate::gpu::lit_line_style(hover_edge.halo, face_edge_width + 3.0, true)
+                .zip(crate::gpu::lit_line_style(hover_edge.core, face_edge_width, true))
                 .is_some_and(|(halo, core)| lit_shared.add(app, b, halo, core));
         if block_lit.is_some() || shared_lit {
             if let Some(lit) = block_lit {
@@ -11289,7 +11333,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let shaded = app.ui.visual_style != 2;
             for (ei, e) in m.edges.iter().enumerate() {
                 if m.edge_pickable(ei) && shaded && !m.shaded_edge_visible(ei) {
-                    whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
+                    whole_body_edge_lines(&mut feedback, e, hover_edge, face_edge_width);
                 }
             }
             continue;
@@ -11299,9 +11343,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 continue;
             }
             if whole {
-                whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
+                whole_body_edge_lines(&mut feedback, e, hover_edge, face_edge_width);
             } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
-                edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+                edge_lines(&mut feedback, e, hover_edge, face_edge_width, &[]);
             }
         }
     }
@@ -11355,7 +11399,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
-                let draw_fill = !(outlines && has_pickable_outline(&m));
+                let edges: Vec<usize> = patch_edges(&m, &patch).filter(|&e| m.edges.get(e).is_some_and(|p| p.len() >= 2)).collect();
+                let draw_fill = !(outline_only && !edges.is_empty()) && !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
                     && !selected
@@ -11390,10 +11435,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         }
                     }
                 }
-                for e in patch_edges(&m, &patch) {
+                let face_edge_cols = lit_hover_edge.unwrap_or(hover_edge);
+                for e in edges {
                     if let Some(p) = m.edges.get(e) {
-                        let edge_sel = selected && items.iter().any(|x| matches!(x, Sel::Edge { body: eb, index: ei, .. } if eb == body && *ei == e));
-                        let (cols, w) = if edge_sel { (selected_edge, 4.0) } else { (hover_edge, 1.5) };
+                        let edge_sel = (selected || outline_only)
+                            && items.iter().any(|x| matches!(x, Sel::Edge { body: eb, index: ei, .. } if eb == body && *ei == e));
+                        let (cols, w) = if edge_sel { (selected_edge, 4.0) } else { (face_edge_cols, face_edge_width) };
                         edge_lines(&mut feedback, p, cols, w, &[]);
                     }
                 }
@@ -11427,7 +11474,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
         // would show over the resized one.
         // A letter of a sketch text lights the whole text, as a click picks it.
-        Some(Hit::Profile { sketch, index }) if crate::dim_view::previewed_sketch(app) != Some(*sketch) => {
+        Some(Hit::Profile { sketch, index }) if crate::dim_view::previewed_sketch(app) != Some(*sketch) && hover_profile_shown(app) => {
             // A dialog row lights its own item alone, whatever a click in the view would pick.
             let lit = if list_hover.is_some() { vec![*index] } else { hovered_profiles(app, *sketch, *index) };
             for index in lit {
@@ -24605,6 +24652,175 @@ mod tests {
         app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.chamfer");
         assert!(app.dialog.is_some());
         assert!(!has(&app, t.hover_feature_edge), "a command running: only the face lights up");
+    }
+
+    #[test]
+    fn hover_face_outline_only_draws_orange_edges_without_face_fill() {
+        let mut app = cylinder_app();
+        let st = app.session.world_state().unwrap();
+        let b = &st.bodies[0];
+        let m = b.mesh();
+        let top_edge = m.edges.iter().position(|e| e.len() > 3 && e.iter().all(|p| (p.z - 20.0).abs() < 1e-6)).unwrap();
+        let face = m.edge_faces[top_edge][0] as usize;
+        let mid = polyline_mid(&m.edges[top_edge]);
+        app.viewport.hover = Some(Hit::Face { body: b.name.clone(), index: face, point: mid });
+        let t = Tokens::get();
+        let has = |app: &SolveApp, c: Color32| build_highlight(app).palette.entries().contains(&c4(c));
+
+        assert!(app.preferences.hover_face_outline_only, "on by default in low-flash build");
+        let outline_key = highlight_geometry_key(&app);
+        let outline_scene = build_highlight(&app).merged();
+        assert!(outline_scene.tris.is_empty(), "outline-only face hover emits no fill triangles");
+        assert!(has(&app, t.hover_edge_lit), "outline-only draws boundary edges in hover_edge_lit");
+        assert!(has(&app, t.hover_edge_lit.gamma_multiply(0.8)), "hidden boundary edges stay visible");
+
+        app.preferences.hover_face_outline_only = false;
+        assert_ne!(highlight_geometry_key(&app), outline_key, "preference changes highlight cache key");
+        let legacy_scene = build_highlight(&app).merged();
+        assert!(!legacy_scene.tris.is_empty(), "disabled preference lights the face triangles");
+        assert!(!has(&app, t.hover_edge_lit), "disabled preference does not use orange edge outline");
+
+        app.preferences.hover_face_outline_only = true;
+        app.session.selection = vec![Sel::Edge { body: b.name.clone(), index: top_edge, point: mid }];
+        assert!(has(&app, t.sel_edge), "selected edges retain selection colour");
+
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Graphics", "hover_face_outline_only": false}));
+        assert!(!h.app.preferences.hover_face_outline_only);
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert!(h.app.preferences.hover_face_outline_only, "Graphics defaults reset hover_face_outline_only to true");
+    }
+
+    #[test]
+    fn hover_face_outline_only_falls_back_on_display_only_meshes_and_follows_move() {
+        // 1. Through-face outline follows Move carry transform.
+        let mut app = cylinder_app();
+        let st = app.session.world_state().unwrap();
+        let b = &st.bodies[0];
+        let m = b.mesh();
+        let top_edge = m.edges.iter().position(|e| e.len() > 3 && e.iter().all(|p| (p.z - 20.0).abs() < 1e-6)).unwrap();
+        let face = m.edge_faces[top_edge][0] as usize;
+        let mid = polyline_mid(&m.edges[top_edge]);
+        app.start("solid.move");
+        {
+            let d = app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Body { name: b.name.clone() }];
+            if let crate::dialogs::Kind::Move { x, .. } = &mut d.kind {
+                *x = "100 mm".into();
+            }
+        }
+        assert!(crate::dialogs_move::chained(&app).is_some(), "Move transform should carry the body");
+        app.preferences.hover_face_outline_only = true;
+        app.viewport.hover = Some(Hit::Face { body: b.name.clone(), index: face, point: mid });
+        app.viewport.hover_profile_behind = true;
+        let moved_scene = build_highlight(&app).merged();
+        assert!(moved_scene.xray.is_empty(), "outline-only through-face emits no xray fill triangles");
+        let max_line_x = moved_scene
+            .lines
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .flat_map(|row| [f32::from_le_bytes(row[0..4].try_into().unwrap()), f32::from_le_bytes(row[12..16].try_into().unwrap())])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_line_x > 80.0, "through-face outline should follow the 100 mm Move carry (max x={max_line_x})");
+
+        // 2. Imported 3MF mesh with display-only edges falls back to hover fill so feedback is not lost.
+        let h = crate::scenario::Harness::new();
+        let path = h.dir.join("box.3mf");
+        let mut mesh_app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        mesh_app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        mesh_app.run("file.save_mesh", json!({"path":path})).unwrap();
+        mesh_app.run("file.new", json!({})).unwrap();
+        mesh_app.run("file.insert_mesh", json!({"path":path})).unwrap();
+        mesh_app.set_origin_shown(false);
+        mesh_app.preferences.hover_face_outline_only = true;
+        let world = crate::open_meshing::session_world(&mesh_app.session);
+        let mesh_body = &world.bodies[0];
+        let body_name = mesh_body.name.clone();
+        assert!(!has_pickable_outline(&mesh_body.mesh()), "imported 3MF mesh edges are display-only");
+
+        mesh_app.viewport.hover = Some(Hit::Face { body: body_name.clone(), index: 0, point: Vec3::ZERO });
+        assert!(!build_highlight(&mesh_app).merged().tris.is_empty(), "single-face hover falls back to fill");
+
+        mesh_app.viewport.hover_profile_behind = true;
+        assert!(!build_highlight(&mesh_app).merged().xray.is_empty(), "through-face hover falls back to xray fill");
+
+        mesh_app.viewport.hover = None;
+        mesh_app.viewport.hover_profile_behind = false;
+        mesh_app.viewport.hover_bodies = vec![body_name];
+        assert!(!build_highlight(&mesh_app).merged().tris.is_empty(), "whole-body hover falls back to fill");
+    }
+
+    #[test]
+    fn hover_profile_commands_only_suppresses_idle_profile_hover_until_command_wants_profiles() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Outline"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[30,0],"p1":[50,10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sketch = s.doc.find_feature("Outline").unwrap().id;
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_origin_shown(false);
+        app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        let t = Tokens::get();
+        let has = |app: &SolveApp, c: Color32| build_highlight(app).palette.entries().contains(&c4(c));
+
+        assert!(app.preferences.hover_profile_commands_only, "on by default in low-flash build");
+        assert!(!has(&app, t.hover_profile), "idle hover suppresses profile fill by default");
+        assert!(!has(&app, t.hover_profile_edge), "idle hover suppresses profile outline by default");
+
+        app.preferences.hover_profile_commands_only = false;
+        assert!(has(&app, t.hover_profile), "disabled preference hovers profile fill");
+        assert!(has(&app, t.hover_profile_edge), "disabled preference hovers profile outline");
+
+        app.preferences.hover_profile_commands_only = true;
+        assert!(!has(&app, t.hover_profile), "idle hover suppresses profile fill");
+        assert!(!has(&app, t.hover_profile_edge), "idle hover suppresses profile outline");
+
+        // Constant closed-profile shading in the sketch scene remains intact, both idle and while editing.
+        let sketch_scene = build_sketch_scene(&app, &display_proj(&app));
+        assert!(sketch_scene.palette.entries().contains(&c4(t.profile_fill)), "constant sketch profile shading stays visible");
+
+        app.session.active_sketch = Some(sketch);
+        assert!(!has(&app, t.hover_profile), "active sketch hover suppresses profile fill");
+        assert!(!has(&app, t.hover_profile_edge), "active sketch hover suppresses profile outline");
+        let active_sketch_scene = build_sketch_scene(&app, &display_proj(&app));
+        assert!(active_sketch_scene.palette.entries().contains(&c4(t.profile_fill)), "constant sketch profile shading stays visible while editing");
+        app.session.active_sketch = None;
+
+        app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.fillet");
+        assert!(app.dialog.is_some());
+        assert!(!has(&app, t.hover_profile), "non-profile command does not highlight profiles");
+        assert!(!has(&app, t.hover_profile_edge), "non-profile command does not outline profiles");
+
+        app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.extrude");
+        assert!(app.dialog.is_some());
+        assert!(has(&app, t.hover_profile), "profile command highlights profile fill");
+        assert!(has(&app, t.hover_profile_edge), "profile command highlights profile outline");
+
+        // Revolve with Axis active: unhovered/unpicked profiles stay suppressed, but hovering the picked Profile chip keeps feedback.
+        app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.revolve");
+        {
+            let d = app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+            d.active = 1;
+        }
+        assert!(!command_wants_profiles(&app), "Axis input does not accept profiles");
+        app.viewport.hover = Some(Hit::Profile { sketch, index: 1 });
+        assert!(!has(&app, t.hover_profile), "non-profile input keeps viewport profile hover suppressed");
+        assert!(!has(&app, t.hover_profile_edge), "non-profile input keeps viewport profile outline suppressed");
+
+        app.dialog.as_mut().unwrap().list_hover = Some((0, Sel::Profile { sketch, index: 0 }));
+        app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        assert!(hover_profile_shown(&app), "explicit list_hover on picked Profile exempts suppression");
+        assert!(has(&app, t.hover_profile), "hovered Profile chip highlights picked profile fill");
+        assert!(has(&app, t.hover_profile_edge), "hovered Profile chip highlights picked profile outline");
+
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Graphics", "hover_profile_commands_only": false}));
+        assert!(!h.app.preferences.hover_profile_commands_only);
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert!(h.app.preferences.hover_profile_commands_only, "Graphics defaults reset hover_profile_commands_only to true");
     }
 
     /// A click on a face of a wall in pieces takes the whole wall (`grouped_selection`), so every
